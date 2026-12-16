@@ -465,8 +465,8 @@ takes `alu_result`. The same bus supplies the memory write data (`data_in`), IO_
 |---|---|---|
 | ALU_A_MUX (`sel_alu_a`) | `out_a`, CU `data`, PC, MDR | Selects operand A. |
 | ALU_B_MUX (`sel_alu_b`) | `out_b`, TMP, IO_CTRL `input`, CU `data`, PS | Selects operand B. |
-| ALU (`alu_op`) | A, B, carry from PS | Produces `alu_result`, NZVC flags and `div_zero` for the CU. |
-| PS_MUX → PS (`sel_ps_mux`) | ALU flags or `alu_result` | `latch_n`, `latch_z`, `latch_v`, `latch_c` and `latch_ie` update individual bits. The CU reads NZVC and IE. |
+| ALU (`alu_op`) | A, B, carry from PS | Drives `alu_result` on the main bus, sends NZVC to PS_MUX and reports `div_zero` to the CU. |
+| PS_MUX → PS (`sel_ps_mux`) | ALU flags or `alu_result` | The write mask `latch_ps[0:4]` groups `latch_n`, `latch_z`, `latch_v`, `latch_c` and `latch_ie`, in that order. The CU reads NZVC and IE. |
 | TMP MUX → TMP (`sel_tmp`, `latch_tmp`) | MDR or `alu_result` | Holds a source operand, a result awaiting a store or the running sum of `addm`. |
 | MAR_MUX → MAR (`sel_mar`, `latch_mar`) | `alu_result`, PC, MDR or MAR_DST | Supplies `addr` for instruction fetches and data accesses. |
 | MAR_DST (`latch_mar_dst`) | MAR | Saves the destination address while MAR is used to fetch the source. |
@@ -485,7 +485,7 @@ input byte raises `request_interrupt` independently of a port read.
 ![ControlUnit](docs/scheme/control_unit.png)
 
 The step register holds the current state. Combinational control logic computes `next_step` and the
-control signals from that state, the opcode and COUNT in IR, `mode`, `fits` and `last` from FIELD_EXT,
+control signals from that state, the instruction in IR, `mode`, `fits` and `last` from FIELD_EXT,
 and the inputs `NZVC`, `irq`, `ready` and `div_zero`. A pending memory access holds the step until
 `ready`. The step register has separate `latch_step` and `reset_step` controls.
 
@@ -516,7 +516,7 @@ give the offset 4. At POS = 24, only 8 bits remain, so the next 20-bit operand g
 | Register file | `reg` drives `sel_reg_b` directly. `latch_dst_reg` saves it in DST_REG. REG_A_MUX (`sel_reg_a_mux`) and REG_W_MUX (`sel_reg_w_mux`) independently select `reg`, DST_REG or 0 (`rsp`) for `sel_reg_a` and `sel_reg_w`. |
 | ALU inputs | `sel_data_mux` selects 0, 4 or the decoded immediate/offset. Both ALU input multiplexers receive this `data` value. |
 | I/O | FIELD_EXT supplies `PORT_ADDR` directly. For `out`, the CU saves the source in TMP and resets IDX and POS to select the port again. |
-| PC update | ADD MUX (`sel_add_mux`) selects 4 or the PC-relative offset for the dedicated PC adder. PC MUX (`sel_pc_mux`) selects the sum or MDR. `latch_pc` loads PC, which feeds the adder and the DataPath. |
+| PC update | Inside `PC_NEXT`, ADD MUX (`sel_add_mux`) selects 4 or the offset from FIELD_EXT to add to PC. PC MUX (`sel_pc_mux`) selects the sum or MDR. `latch_pc` loads the result into PC, which feeds back into `PC_NEXT` and drives the DataPath. |
 
 **Interrupts.** The CU records `request_interrupt` in `irq_pending`. The AND gate computes
 `irq = irq_pending AND IE`. At an instruction boundary, an asserted `irq` redirects the next step
@@ -534,25 +534,29 @@ either the cached word or RAM output to MDR.
 
 **Tag lookup and read hits.** The cache is fully associative, with 16 lines of 16 bytes each.
 The tag comparator checks `addr[31:4]` against all valid entries in `tag_array` in parallel and
-reports `hit` and `line_number`. On an aligned read hit, the controller selects that line in
-`data_array`, INDEX ARR MUX selects the word using `addr[3:2]`, and D_OUT_MUX returns it in one tick.
+reports `hit` and `line_number`. On an aligned read hit, the controller stays in `IDLE` and leaves RAM idle
+(`ram_op = 00`). It selects the matching line in `data_array`, and INDEX ARR MUX selects the word
+using `addr[3:2]`. D_OUT_MUX returns the word to MDR and the controller asserts `ready` in the same tick.
 
 **Read misses.** The controller chooses an invalid line if available, otherwise the tree-PLRU victim.
 The original `addr` stays in MAR throughout the fill.
 
-1. In `IDLE`, the AND mask clears the low four address bits. EFF_ADDR_MUX selects this line base
-   for `effective_addr`.
+The diagram groups the AND mask, incrementer and EFF_ADDR_MUX inside `EFF_ADDR_NEXT`.
+`sel_eff_addr` selects the next address and `latch_eff_addr` loads it into `effective_addr`.
+
+1. In `IDLE`, the controller selects the line base. The mask keeps `addr[31:4]` in place and clears
+   the low four bits, giving the 32-bit byte address `addr & 0xFFFFFFF0`.
 2. In `FILL`, ADDR_MUX sends `effective_addr` to RAM. For each completed read, D_ARR_MUX routes
    RAM data to `data_array`, INDEX ARR MUX selects `effective_addr[3:2]`, and `data_arr_wr` writes
-   the word. EFF_ADDR_MUX feeds back `effective_addr + 4` for the next transfer.
+   the word. On each `ram_done`, the controller loads `effective_addr + 4` from `EFF_ADDR_NEXT`.
 3. In `TAG`, `ta_wr` installs the tag, the controller updates tree-PLRU and the cache returns the
    word selected by the original `addr[3:2]`. Read hits also update tree-PLRU.
 
 **Writes and unaligned accesses.** ADDR_MUX selects the original address for writes and bypass reads.
 Every write goes to RAM. On an aligned hit, D_ARR_MUX also routes `data_in` to the cached word.
 A write miss does not allocate a line. An unaligned read bypasses the arrays. After an unaligned
-write, the controller invalidates any cached line touched by the four bytes. A second invalidation
-step is needed only for a write starting at byte 13, 14 or 15 of a line.
+write, `INV1` clears the valid bit of any line matching `addr`. If the write starts at byte 13, 14
+or 15 of a line, `INV2` checks `addr + 4` and invalidates the second line if present.
 
 | Access | Ticks | Controller states |
 |---|---:|---|
